@@ -1,0 +1,673 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<base href="../../">
+<title>F1 2026 Motion Edit 3D</title>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }</script>
+<style>
+  html, body { margin: 0; background: #000; }
+  canvas#cv { display: block; width: 100vw; height: auto; max-width: 540px; margin: 0 auto; }
+</style>
+</head>
+<body>
+<canvas id="cv" width="1080" height="1920"></canvas>
+<script type="module">
+// F1 2026 fan edit in the style of a kinetic-typography reel: 3D scenes (Three.js, the repo's 2026 car model in
+// team colours) composited with 2D type on a canvas. render(t) draws a frame from the time alone, 120 BPM.
+import * as THREE from 'three';
+import { buildCar, carModelReady, TEAMS } from './js/models.js';
+
+const W = 1080, H = 1920, CX = W / 2, CY = H / 2, DURATION = 26;
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const mk = (w = W, h = H) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+const BUF = mk(), bctx = BUF.getContext('2d');
+const L1 = mk(), l1 = L1.getContext('2d');
+const SMALL = mk(W / 4, H / 4), sctx = SMALL.getContext('2d');
+const FD = '"Inter Display", Inter, sans-serif', FM = '"JetBrains Mono", monospace';
+const C = { red: '#e10600', redHot: '#ff2a1a', gold: '#ffc861', cream: '#fff3dc', navy: '#05070f', paper: '#f3f2ee', ink: '#0c0c0e', orange: '#ff6a13' };
+
+// ------------------------------------------------------------------ 2D helpers
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const E = {
+  outExpo: k => (k >= 1 ? 1 : 1 - Math.pow(2, -10 * k)),
+  inExpo: k => (k <= 0 ? 0 : Math.pow(2, 10 * k - 10)),
+  inOutCubic: k => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2),
+  outCubic: k => 1 - Math.pow(1 - k, 3),
+  inCubic: k => k * k * k,
+  outBack: k => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); },
+  inOutExpo: k => (k <= 0 ? 0 : k >= 1 ? 1 : k < 0.5 ? Math.pow(2, 20 * k - 10) / 2 : (2 - Math.pow(2, -20 * k + 10)) / 2),
+};
+function rng(seed) { return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const font = (size, weight = 700, fam = FD) => `${weight} ${size}px ${fam}`;
+function txt(c, s, x, y, o = {}) {
+  c.save();
+  c.font = font(o.size || 80, o.weight || 700, o.fam || FD);
+  c.textAlign = o.align || 'center'; c.textBaseline = o.base || 'middle';
+  if (o.spacing !== undefined) c.letterSpacing = o.spacing + 'px';
+  c.globalAlpha *= o.alpha === undefined ? 1 : o.alpha;
+  if (o.blur) c.filter = `blur(${o.blur.toFixed(2)}px)`;
+  if (o.glow) { c.shadowColor = o.glowColor || o.color; c.shadowBlur = o.glow; }
+  if (o.skew) { c.translate(x, y); c.transform(1, 0, o.skew, 1, 0, 0); x = 0; y = 0; }
+  if (o.stroke) { c.strokeStyle = o.stroke; c.lineWidth = o.lineWidth || 3; c.strokeText(s, x, y); }
+  else { c.fillStyle = o.color || '#fff'; c.fillText(s, x, y); }
+  c.restore();
+}
+function measure(s, size, weight = 700, fam = FD, spacing = 0) {
+  ctx.save(); ctx.font = font(size, weight, fam); ctx.letterSpacing = spacing + 'px';
+  const w = ctx.measureText(s).width; ctx.restore(); return w;
+}
+const clear = (c) => { c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.globalCompositeOperation = 'source-over'; c.filter = 'none'; c.clearRect(0, 0, c.canvas.width, c.canvas.height); };
+// composite with directional / zoom / spin blur; sample count follows the smear length so fast moves don't strobe
+function blit(src, o = {}) {
+  const dx = o.dx || 0, dy = o.dy || 0, zoom = o.zoom || 0, spin = o.spin || 0;
+  const span = Math.max(Math.hypot(dx, dy), Math.abs(zoom) * 1100, Math.abs(spin) * 1100);
+  const n = Math.min(64, Math.max(o.n || 12, Math.ceil(span / 8)));
+  const ox = o.cx === undefined ? CX : o.cx, oy = o.cy === undefined ? CY : o.cy;
+  const moving = span > 0.5;
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (o.op) ctx.globalCompositeOperation = o.op;
+  if (o.filter) ctx.filter = o.filter;
+  const a0 = o.alpha === undefined ? 1 : o.alpha;
+  if (!moving) { ctx.globalAlpha = a0; ctx.drawImage(src, 0, 0, W, H); ctx.restore(); return; }
+  for (let i = 0; i < n; i++) {
+    const k = i / (n - 1) - 0.5, s = 1 + zoom * (k + 0.5), r = spin * k;
+    ctx.globalAlpha = a0 / (i + 1);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.translate(ox + dx * k, oy + dy * k); ctx.rotate(r); ctx.scale(s, s); ctx.translate(-ox, -oy);
+    ctx.drawImage(src, 0, 0, W, H);
+  }
+  ctx.restore();
+}
+function post(o) { clear(bctx); bctx.drawImage(cv, 0, 0); blit(BUF, o); }
+function layer(fn, o) { clear(l1); fn(l1); blit(L1, o); }
+function bg(c, col) { c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.fillStyle = col; c.fillRect(0, 0, W, H); c.restore(); }
+function radial(c, x, y, r, stops) { const g = c.createRadialGradient(x, y, 0, x, y, r); stops.forEach(([o, col]) => g.addColorStop(o, col)); c.fillStyle = g; c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill(); }
+function rrect(c, x, y, w, h, r) { c.beginPath(); c.roundRect(x, y, w, h, r); }
+// bloom: bright parts only (contrast pushes the darks to black), blurred small, added back
+function bloom(strength = 0.6, px = 10, contrast = 2.6) {
+  clear(sctx); sctx.filter = `contrast(${contrast}) brightness(0.9) blur(${px}px)`; sctx.drawImage(cv, 0, 0, W / 4, H / 4); sctx.filter = 'none';
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = strength; ctx.drawImage(SMALL, 0, 0, W, H); ctx.restore();
+}
+const GRAIN = [];
+{ const R = rng(7); for (let g = 0; g < 4; g++) { const c = mk(540, 960), x = c.getContext('2d'), d = x.createImageData(540, 960); for (let i = 0; i < d.data.length; i += 4) { const v = R() * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 255; } x.putImageData(d, 0, 0); GRAIN.push(c); } }
+function grain(t, a = 0.07) { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = a; ctx.globalCompositeOperation = 'overlay'; ctx.imageSmoothingEnabled = false; ctx.drawImage(GRAIN[Math.floor(t * 30) % 4], 0, 0, W, H); ctx.restore(); }
+function vignette(a = 0.55) { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); const g = ctx.createRadialGradient(CX, CY, 320, CX, CY, 1250); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, `rgba(0,0,0,${a})`); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.restore(); }
+function tex(w, h, fn, repeat) { const c = mk(w, h); fn(c.getContext('2d'), w, h); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; if (repeat) { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(...repeat); } return t; }
+
+// ------------------------------------------------------------------ 3D setup
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const GL = renderer.domElement;
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(35, W / H, 0.05, 3000);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+function shoot(pos, target, fov = 35, roll = 0) {
+  cam.position.copy(pos); cam.up.set(Math.sin(roll), Math.cos(roll), 0); cam.lookAt(target);
+  if (cam.fov !== fov) { cam.fov = fov; cam.updateProjectionMatrix(); }
+}
+const pmrem = new THREE.PMREMGenerator(renderer);
+function envFrom(build) { const e = new THREE.Scene(); build(e); return pmrem.fromScene(e, 0.02).texture; }
+const envBox = (e, w, h, col, k, p) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(col).multiplyScalar(k), side: THREE.DoubleSide })); m.position.set(...p); m.lookAt(0, 0, 0); e.add(m); };
+const ENV = {
+  studio: envFrom(e => { e.background = new THREE.Color('#030304'); envBox(e, 14, 5, '#fff', 5, [0, 9, 0]); envBox(e, 2.5, 9, '#ff2638', 4, [-9, 2.5, 4]); envBox(e, 3, 10, '#e4ecff', 4.5, [6, 3, -9]); envBox(e, 16, 1.2, '#fff', 1.4, [9, 1.4, 6]); }),
+  white: envFrom(e => { e.background = new THREE.Color('#d8d8d6'); envBox(e, 30, 30, '#fff', 2.2, [0, 12, 0]); envBox(e, 20, 6, '#fff', 1.5, [12, 3, 4]); envBox(e, 20, 6, '#fff', 1.2, [-12, 3, -4]); }),
+  night: envFrom(e => { e.background = new THREE.Color('#05060c'); envBox(e, 40, 3, '#ffd29a', 3, [0, 10, -30]); envBox(e, 4, 4, '#ffd29a', 5, [14, 8, 0]); envBox(e, 4, 4, '#ffd29a', 5, [-14, 8, 6]); }),
+};
+
+// groups per set; render(t) switches them on
+const G = {}; for (const k of ['studio', 'grid', 'ring', 'white', 'map', 'spot', 'night', 'team']) { G[k] = new THREE.Group(); scene.add(G[k]); }
+const setGroups = (...on) => { for (const k in G) G[k].visible = on.includes(k); };
+
+// --- lights reused by several sets
+const amb = new THREE.HemisphereLight('#c9d3e6', '#1a0d10', 0.15); scene.add(amb);
+const key = new THREE.DirectionalLight('#ffffff', 2.4); key.castShadow = true; key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -6, right: 6, top: 6, bottom: -6, near: 0.5, far: 40 }); key.shadow.bias = -0.0004; key.shadow.normalBias = 0.02;
+scene.add(key, key.target);
+const rimA = new THREE.SpotLight('#ff2436', 0, 30, 0.6, 0.9, 2), rimB = new THREE.SpotLight('#dfe9ff', 0, 30, 0.6, 1, 2);
+scene.add(rimA, rimA.target, rimB, rimB.target);
+function lights(o) {
+  amb.intensity = o.amb ?? 0.15; amb.color.set(o.ambSky || '#c9d3e6'); amb.groundColor.set(o.ambGround || '#1a0d10');
+  key.intensity = o.key ?? 0; key.color.set(o.keyColor || '#ffffff'); key.position.copy(o.keyPos || V(1.5, 9, 2.5)); key.target.position.copy(o.keyTarget || V(0, 0, 0)); key.castShadow = !!o.shadow;
+  rimA.intensity = o.rimA ?? 0; rimA.color.set(o.rimAColor || '#ff2436'); rimA.position.copy(o.rimAPos || V(-6.5, 2.2, 3.5)); rimA.target.position.copy(o.rimATarget || V(0, 0.3, 0)); rimA.angle = o.rimAAngle || 0.6;
+  rimB.intensity = o.rimB ?? 0; rimB.color.set(o.rimBColor || '#dfe9ff'); rimB.position.copy(o.rimBPos || V(3, 6, -8)); rimB.target.position.copy(o.rimBTarget || V(0, 0.2, 0)); rimB.angle = o.rimBAngle || 0.6;
+  renderer.toneMappingExposure = o.exposure ?? 1;
+  scene.environment = o.env || null; scene.environmentIntensity = o.envI ?? 1;
+  scene.background = o.bg ? new THREE.Color(o.bg) : null;
+  scene.fog = o.fog ? new THREE.Fog(o.fog[0], o.fog[1], o.fog[2]) : null;
+}
+
+// --- floors
+const darkFloor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial({ color: '#0b0c10', roughness: 0.32, metalness: 0.4 }));
+darkFloor.rotation.x = -Math.PI / 2; darkFloor.receiveShadow = true; darkFloor.material.envMapIntensity = 0.12;
+const whiteFloor = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: '#f1f0ec', roughness: 0.9 }));
+whiteFloor.rotation.x = -Math.PI / 2; whiteFloor.receiveShadow = true; G.white.add(whiteFloor);
+const shadowFloor = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.ShadowMaterial({ opacity: 0.55 }));
+shadowFloor.rotation.x = -Math.PI / 2; shadowFloor.receiveShadow = true; G.team.add(shadowFloor);
+
+// --- asphalt + kerb textures
+const asphaltTex = tex(512, 512, (c, w, h) => { c.fillStyle = '#2a2b30'; c.fillRect(0, 0, w, h); const R = rng(9); for (let i = 0; i < 26000; i++) { const v = 25 + R() * 45; c.fillStyle = `rgb(${v},${v},${v + 4})`; c.fillRect(R() * w, R() * h, 1.5, 1.5); } c.fillStyle = 'rgba(15,15,18,.5)'; c.fillRect(w * 0.45, 0, w * 0.1, h); }, [6, 40]);
+const kerbTex = tex(64, 256, (c, w, h) => { for (let i = 0; i < 4; i++) { c.fillStyle = i % 2 ? '#f2f2f2' : '#d40a00'; c.fillRect(0, i * h / 4, w, h / 4); } }, [1, 60]);
+const grassTex = tex(256, 256, (c, w, h) => { c.fillStyle = '#16301a'; c.fillRect(0, 0, w, h); const R = rng(3); for (let i = 0; i < 6000; i++) { c.fillStyle = `rgba(${40 + R() * 40},${80 + R() * 60},${40 + R() * 30},.6)`; c.fillRect(R() * w, R() * h, 2, 2); } }, [8, 60]);
+
+// --- cars
+const HERO_TEAM = TEAMS.find(t => t.id === 'fer');
+const SHOW = ['mcl', 'fer', 'mer', 'rbr'].map(id => TEAMS.find(t => t.id === id));
+const cars = {};
+function makeCar(team, num) {
+  const car = buildCar(team, false, num);
+  car.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  const rig = new THREE.Group(); rig.add(car); scene.add(rig); rig.visible = false;
+  return { rig, car };
+}
+function spin(c, rot) { for (const w of c.car.userData.wheels || []) w.wheel.rotation.x = -rot; }
+function steer(c, a) { for (const w of c.car.userData.wheels || []) if (w.front) w.pivot.rotation.y = a; }
+function rain(c, on) { c.car.userData.rainLight?.material.color.setHex(on ? 0xff0000 : 0x330000); }
+function showCar(c, x = 0, y = 0, z = 0, ry = 0) { c.rig.visible = true; c.rig.position.set(x, y, z); c.rig.rotation.set(0, ry, 0); return c; }
+const hideCars = () => { for (const k in cars) cars[k].rig.visible = false; };
+
+// --- start gantry (G.grid)
+const lamps = [];
+{
+  const gm = new THREE.MeshStandardMaterial({ color: '#15161a', roughness: 0.5, metalness: 0.5 });
+  const beam = new THREE.Mesh(new THREE.BoxGeometry(11, 0.7, 0.6), gm); beam.position.set(0, 7.6, -22); G.grid.add(beam);
+  for (const x of [-5.8, 5.8]) { const p = new THREE.Mesh(new THREE.BoxGeometry(0.5, 8, 0.5), gm); p.position.set(x, 4, -22); G.grid.add(p); }
+  for (let i = 0; i < 5; i++) {
+    const x = -4 + i * 2;
+    const pod = new THREE.Mesh(new THREE.BoxGeometry(1.3, 3.6, 0.7), new THREE.MeshStandardMaterial({ color: '#0c0c0e', roughness: 0.6 }));
+    pod.position.set(x, 5.4, -21.7); G.grid.add(pod);
+    const col = [];
+    for (let j = 0; j < 4; j++) {
+      const m = new THREE.MeshBasicMaterial({ color: '#2a0707', toneMapped: false });
+      const lamp = new THREE.Mesh(new THREE.CircleGeometry(0.4, 40), m);
+      lamp.position.set(x, 6.7 - j * 0.86, -21.33); G.grid.add(lamp); col.push(m);
+    }
+    lamps.push(col);
+  }
+  const road = new THREE.Mesh(new THREE.PlaneGeometry(16, 400), new THREE.MeshStandardMaterial({ map: asphaltTex, roughness: 0.85 }));
+  road.rotation.x = -Math.PI / 2; road.position.z = -150; road.receiveShadow = true; G.grid.add(road);
+  // grid boxes
+  const lm = new THREE.MeshBasicMaterial({ color: '#d8d8d8' });
+  for (let i = 0; i < 6; i++) { const b = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 0.18), lm); b.rotation.x = -Math.PI / 2; b.position.set(i % 2 ? 2.4 : -2.4, 0.01, -8 + i * 8 - 3); G.grid.add(b); }
+  const sl = new THREE.Mesh(new THREE.PlaneGeometry(16, 0.5), new THREE.MeshBasicMaterial({ color: '#f0f0f0' })); sl.rotation.x = -Math.PI / 2; sl.position.set(0, 0.012, -18); G.grid.add(sl);
+  for (const s of [-1, 1]) {
+    const k = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 400), new THREE.MeshStandardMaterial({ map: kerbTex, roughness: 0.7 })); k.rotation.x = -Math.PI / 2; k.position.set(s * 8.6, 0.01, -150); G.grid.add(k);
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(0.4, 1.1, 400), new THREE.MeshStandardMaterial({ color: '#d7d9de', roughness: 0.6 })); wall.position.set(s * 11, 0.55, -150); G.grid.add(wall);
+  }
+}
+function setLamps(n, kOn = 1) { lamps.forEach((col, i) => col.forEach((m, j) => { const on = i < n && j >= 2; m.color.set(on ? new THREE.Color('#ff1a0a').multiplyScalar(3 * kOn) : new THREE.Color('#1c0505')); })); }
+
+// --- rotating text rings (G.ring)
+function ringTex(str, col = '#ffffff') {
+  return tex(4096, 256, (c, w, h) => {
+    c.font = font(150, 900); c.textBaseline = 'middle'; c.letterSpacing = '10px';
+    let x = 0; const words = str.split('·');
+    while (x < w) for (const wd of words) { c.fillStyle = col; c.fillText(wd.trim(), x, h / 2); x += c.measureText(wd.trim()).width + 40; c.fillStyle = C.redHot; c.beginPath(); c.arc(x, h / 2, 18, 0, Math.PI * 2); c.fill(); x += 80; if (x > w) break; }
+  });
+}
+const rings = [];
+for (const [r, y, str, sp] of [[4.2, 0.55, 'NEUE ÄRA · AKTIVE AERO · 50 % ELEKTRISCH', 1], [5.0, 1.55, '100 % NACHHALTIGER KRAFTSTOFF · 2026 · 24 RENNEN', -0.7]]) {
+  const t = ringTex(str); t.wrapS = THREE.RepeatWrapping; t.repeat.set(2, 1);
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, r * 0.17, 160, 1, true), new THREE.MeshBasicMaterial({ map: t, transparent: true, side: THREE.DoubleSide, depthWrite: false, toneMapped: false }));
+  m.position.y = y; G.ring.add(m); rings.push([m, sp]);
+}
+
+// --- Monza map (G.map)
+const MONZA = await (await fetch('motion/3d/monza.json')).json();
+const track = (() => {
+  const P = MONZA.filter((_, i) => i % 3 === 0).map(([x, y]) => [x, y]);
+  let mnx = Infinity, mxx = -Infinity, mny = Infinity, mxy = -Infinity;
+  P.forEach(([x, y]) => { mnx = Math.min(mnx, x); mxx = Math.max(mxx, x); mny = Math.min(mny, y); mxy = Math.max(mxy, y); });
+  const s = 36 / Math.max(mxx - mnx, mxy - mny), cx = (mnx + mxx) / 2, cy = (mny + mxy) / 2;
+  return P.map(([x, y]) => V((x - cx) * s, 0, -(y - cy) * s));
+})();
+function ribbon(pts, w, y, closed = true) {
+  const p = closed ? [...pts, pts[0]] : pts, pos = [], idx = [];
+  for (let i = 0; i < p.length; i++) {
+    const a = p[Math.max(0, i - 1)], b = p[Math.min(p.length - 1, i + 1)], dx = b.x - a.x, dz = b.z - a.z, l = Math.hypot(dx, dz) || 1;
+    const nx = -dz / l * w / 2, nz = dx / l * w / 2;
+    pos.push(p[i].x + nx, y, p[i].z + nz, p[i].x - nx, y, p[i].z - nz);
+    if (i) { const k = i * 2; idx.push(k - 2, k - 1, k, k - 1, k + 1, k); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx); return g;
+}
+const mapTex = tex(2048, 2048, (c, w, h) => {
+  c.fillStyle = '#e9ebe3'; c.fillRect(0, 0, w, h);
+  const toT = (p) => [w / 2 + p.x / 60 * w, h / 2 + p.z / 60 * h];
+  c.save(); c.filter = 'blur(40px)'; c.fillStyle = '#a9d59a';
+  const R = rng(4); for (let i = 0; i < track.length; i += 6) { const [x, y] = toT(track[i]); c.beginPath(); c.arc(x + (R() - 0.5) * 200, y + (R() - 0.5) * 200, 160 + R() * 120, 0, Math.PI * 2); c.fill(); }
+  c.restore();
+  c.save(); c.filter = 'blur(2px)'; c.strokeStyle = '#ffffff'; c.lineWidth = 10;
+  for (let i = 0; i < 14; i++) { c.beginPath(); c.moveTo(-100, R() * h); c.bezierCurveTo(w * 0.3, R() * h, w * 0.6, R() * h, w + 100, R() * h); c.stroke(); }
+  c.strokeStyle = '#f5d68a'; c.lineWidth = 22; c.beginPath(); c.moveTo(w * 0.1, -50); c.bezierCurveTo(w * 0.2, h * 0.4, w * 0.05, h * 0.7, w * 0.15, h + 50); c.stroke();
+  c.strokeStyle = '#a7d1f2'; c.lineWidth = 30; c.beginPath(); c.moveTo(w * 0.55, -50); c.bezierCurveTo(w * 0.7, h * 0.3, w * 0.45, h * 0.6, w * 0.62, h + 50); c.stroke();
+  c.restore();
+});
+{
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.MeshBasicMaterial({ map: mapTex, toneMapped: false }));
+  ground.rotation.x = -Math.PI / 2; G.map.add(ground);
+  G.map.add(new THREE.Mesh(ribbon(track, 0.9, 0.02), new THREE.MeshBasicMaterial({ color: '#ffffff', side: THREE.DoubleSide, toneMapped: false })));
+  G.map.add(new THREE.Mesh(ribbon(track, 0.55, 0.03), new THREE.MeshBasicMaterial({ color: '#3a3e47', side: THREE.DoubleSide, toneMapped: false })));
+}
+const progress = new THREE.Mesh(ribbon(track, 0.36, 0.045), new THREE.MeshBasicMaterial({ color: '#ff1a0a', side: THREE.DoubleSide, toneMapped: false })); G.map.add(progress);
+const dot = new THREE.Mesh(new THREE.SphereGeometry(0.42, 32, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color('#ff2a1a').multiplyScalar(1.6), toneMapped: false })); G.map.add(dot);
+const pulse = new THREE.Mesh(new THREE.RingGeometry(0.6, 0.75, 48), new THREE.MeshBasicMaterial({ color: '#ff2a1a', transparent: true, toneMapped: false })); pulse.rotation.x = -Math.PI / 2; G.map.add(pulse);
+const chequer = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.5), new THREE.MeshBasicMaterial({ map: tex(64, 32, (c) => { for (let i = 0; i < 8; i++) for (let j = 0; j < 4; j++) { c.fillStyle = (i + j) % 2 ? '#000' : '#fff'; c.fillRect(i * 8, j * 8, 8, 8); } }) }));
+chequer.rotation.x = -Math.PI / 2; chequer.position.copy(track[0]).setY(0.06); G.map.add(chequer);
+
+// --- spotlight stage (G.spot)
+const spot = new THREE.SpotLight('#9fb2ff', 0, 40, 0.32, 0.5, 1.4); spot.castShadow = true; spot.shadow.mapSize.set(1024, 1024); G.spot.add(spot, spot.target);
+const coneMat = new THREE.MeshBasicMaterial({ map: tex(16, 256, (c, w, h) => { const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, 'rgba(110,130,255,.16)'); g.addColorStop(1, 'rgba(140,160,255,0)'); c.fillStyle = g; c.fillRect(0, 0, w, h); }), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+const cone = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 4.4, 14, 64, 1, true), coneMat); G.spot.add(cone);
+
+// --- night straight (G.night)
+const poles = [];
+{
+  const road = new THREE.Mesh(new THREE.PlaneGeometry(16, 600), new THREE.MeshStandardMaterial({ map: asphaltTex.clone(), roughness: 0.55, metalness: 0.1 }));
+  road.material.map.repeat.set(6, 60); road.material.map.needsUpdate = true;
+  road.rotation.x = -Math.PI / 2; road.position.z = -250; road.receiveShadow = true; G.night.add(road); G.night.userData.road = road;
+  for (const s of [-1, 1]) {
+    const k = new THREE.Mesh(new THREE.PlaneGeometry(1.3, 600), new THREE.MeshStandardMaterial({ map: kerbTex.clone(), roughness: 0.6 })); k.material.map.repeat.set(1, 90); k.material.map.needsUpdate = true;
+    k.rotation.x = -Math.PI / 2; k.position.set(s * 8.6, 0.01, -250); G.night.add(k); G.night.userData['kerb' + s] = k;
+    const gr = new THREE.Mesh(new THREE.PlaneGeometry(60, 600), new THREE.MeshStandardMaterial({ map: grassTex, roughness: 1 })); gr.rotation.x = -Math.PI / 2; gr.position.set(s * 39.3, -0.01, -250); G.night.add(gr);
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(0.4, 1.2, 600), new THREE.MeshStandardMaterial({ color: '#9aa0aa', roughness: 0.5 })); wall.position.set(s * 12, 0.6, -250); G.night.add(wall);
+  }
+  const pm = new THREE.MeshStandardMaterial({ color: '#30323a', roughness: 0.5, metalness: 0.6 });
+  const lm = new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffe2b0').multiplyScalar(4), toneMapped: false });
+  for (let i = 0; i < 16; i++) for (const s of [-1, 1]) {
+    const g = new THREE.Group();
+    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.2, 14, 8), pm); p.position.y = 7; g.add(p);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.7, 0.3), lm); head.position.set(-s * 0.9, 14, 0); head.rotation.z = s * 0.3; g.add(head);
+    g.position.set(s * 14, 0, 0); g.userData = { base: -i * 30 - (s > 0 ? 15 : 0) }; G.night.add(g); poles.push(g);
+  }
+}
+
+await carModelReady;
+cars.hero = makeCar(HERO_TEAM, 16);
+for (const t of SHOW) if (t.id !== 'fer') cars[t.id] = makeCar(t, t.numbers[0]);
+cars.fer = cars.hero;
+G.studio.add(darkFloor);
+const floorFor = (g) => { g.add(darkFloor); };
+
+// render the 3D view and composite it
+function r3(o = {}) { renderer.render(scene, cam); blit(GL, o); }
+
+// ------------------------------------------------------------------ scenes
+// S1 0–2: car in the dark, a warm light sweeping the bodywork, glowing type
+function s1(t) {
+  bg(ctx, '#000');
+  setGroups('studio'); floorFor(G.studio); hideCars(); spin(showCar(cars.hero, 0, 0, 0, 0), 0);
+  const k = seg(t, 0, 2);
+  lights({ amb: 0.02, key: 0, rimA: 140, rimAColor: '#ffae5c', rimAPos: V(4, 2.6, lerp(-6, 5, k)), rimATarget: V(0, 0.4, lerp(-3, 2.5, k)), rimAAngle: 0.35, rimB: 20, rimBColor: '#ff6a2a', rimBPos: V(-5, 3, 0), env: ENV.studio, envI: 0.25, exposure: 0.7, bg: '#000', fog: ['#000', 6, 16] });
+  shoot(V(3.6, 0.75, lerp(-2.2, -0.6, k)), V(0, 0.55, lerp(-0.6, 0.6, k)), 30);
+  const out = E.inExpo(seg(t, 1.72, 2.0));
+  r3({ alpha: E.outCubic(seg(t, 0, 0.8)), zoom: out * 0.3 });
+  bloom(0.3, 8);
+  ctx.save(); ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fillRect(0, 0, W, H); ctx.restore();
+  ctx.save(); ctx.translate(CX, CY); ctx.scale(1 + out * 0.6 + t * 0.03, 1 + out * 0.6 + t * 0.03); ctx.translate(-CX, -CY);
+  const a1 = E.outCubic(seg(t, 0.12, 0.75));
+  txt(ctx, '24 Rennen.', CX, CY - 60, { size: 92, weight: 650, color: C.cream, alpha: a1 * (1 - out), blur: (1 - a1) * 26 + out * 30, spacing: lerp(18, 0, a1), glow: 30, glowColor: 'rgba(255,170,70,.9)' });
+  const a2 = E.outCubic(seg(t, 0.95, 1.4));
+  txt(ctx, 'Ein Traum', CX - 16, CY + 52, { size: 92, weight: 650, color: C.cream, alpha: a2 * (1 - out), blur: (1 - a2) * 26 + out * 30, spacing: lerp(18, 0, a2), glow: 30, glowColor: 'rgba(255,170,70,.9)' });
+  const beat = Math.max(...[1.0, 1.22, 1.5, 1.72].map(b => (t >= b ? Math.exp(-(t - b) * 14) : 0)));
+  const dw = measure('Ein Traum', 92, 650) / 2;
+  ctx.save(); ctx.globalAlpha = a2 * (1 - out); ctx.shadowColor = C.redHot; ctx.shadowBlur = 30 + beat * 50;
+  ctx.fillStyle = beat > 0.3 ? C.redHot : '#ff8a5a'; ctx.beginPath(); ctx.arc(CX - 16 + dw + 32, CY + 66, 13 + beat * 10, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+  ctx.restore();
+}
+
+// S2 2–3: out-of-focus gantry, giant LIGHTS with motion blur
+function s2x(t) { const k = seg(t, 2, 3); return CX + 1400 * (1 - E.outExpo(seg(k, 0, 0.45))) - 140 * k - 1500 * E.inExpo(seg(k, 0.72, 1)); }
+function gridShot(t, push) {
+  setGroups('grid'); hideCars(); spin(showCar(cars.hero, 0, 0, -6, 0), 0); rain(cars.hero, Math.floor(t * 4) % 2 === 0);
+  lights({ amb: 0.35, ambSky: '#3a4a80', ambGround: '#120808', key: 1.2, keyColor: '#9fb0ff', keyPos: V(-8, 14, 10), keyTarget: V(0, 0, -6), shadow: true, rimA: 300, rimAColor: '#ff3a20', rimAPos: V(0, 6, -20), rimATarget: V(0, 0.5, -6), rimB: 120, rimBColor: '#cfe0ff', rimBPos: V(6, 4, 4), rimBTarget: V(0, 0.4, -6), env: ENV.night, envI: 0.6, exposure: 1.0, bg: '#070912', fog: ['#070912', 30, 120] });
+  shoot(V(1.1, 0.55, lerp(1.2, -0.6, push)), V(0, lerp(4.2, 5.0, push), -22), 42);
+}
+function s2(t) {
+  bg(ctx, '#000');
+  setLamps(0); gridShot(3, 0);
+  r3({ filter: 'blur(18px) brightness(0.55)' });
+  const x = s2x(t), v = x - s2x(t - 1 / 30);
+  layer(c => txt(c, 'LIGHTS', x, CY, { size: 300, weight: 900, color: '#ffe9c7', glow: 40, glowColor: 'rgba(255,160,60,.8)', spacing: -6, skew: -0.12 }), { dx: v * 1.2 });
+}
+
+// S3 3–5: 3D start lights, then LIGHTS OUT and the launch
+function s3(t) {
+  bg(ctx, '#000');
+  if (t < 4.5) {
+    const n = Math.min(5, Math.floor((t - 3) / 0.25) + 1);
+    setLamps(n, 1 + Math.exp(-((t - 3) % 0.25) * 10) * 0.6);
+    gridShot(t, E.inOutCubic(seg(t, 3, 4.5)));
+    r3(); bloom(1.1, 10, 3);
+    txt(ctx, `START · ${'●'.repeat(n)}${'○'.repeat(5 - n)}`, CX, H - 260, { size: 34, weight: 500, fam: FM, color: 'rgba(255,255,255,.7)', spacing: 6 });
+  } else {
+    setLamps(0);
+    const k = seg(t, 4.5, 5.0);
+    gridShot(t, 1);
+    const run = E.inCubic(k) * 26;
+    cars.hero.rig.position.z = -6 - run; spin(cars.hero, run / 0.36);
+    shoot(V(1.1, 0.55, -0.6 - run * 0.4), V(0, 2.5, -22 - run), 42 + k * 10);
+    r3({ zoom: 0.08 * k, cy: CY - 200 });
+    ctx.save(); ctx.globalCompositeOperation = 'screen'; radial(ctx, CX, CY, lerp(500, 1300, E.outExpo(k)), [[0, 'rgba(255,60,30,.95)'], [0.35, 'rgba(225,6,0,.6)'], [1, 'rgba(120,0,0,0)']]); ctx.restore();
+    const sc = lerp(1.5, 1, E.outExpo(seg(t, 4.5, 4.7))), ab = 24 * (1 - E.outCubic(seg(t, 4.5, 4.8)));
+    ctx.save(); ctx.translate(CX, CY); ctx.scale(sc, sc); ctx.translate(-CX, -CY);
+    ctx.globalCompositeOperation = 'lighter';
+    txt(ctx, 'LIGHTS', CX - ab, CY - 95, { size: 200, weight: 900, color: '#ff0040', spacing: -4, skew: -0.12 });
+    txt(ctx, 'LIGHTS', CX + ab, CY - 95, { size: 200, weight: 900, color: '#00e5ff', spacing: -4, alpha: 0.8, skew: -0.12 });
+    ctx.globalCompositeOperation = 'source-over';
+    txt(ctx, 'LIGHTS', CX, CY - 95, { size: 200, weight: 900, color: '#fff', spacing: -4, skew: -0.12 });
+    txt(ctx, 'OUT', CX, CY + 95, { size: 260, weight: 900, color: '#fff', spacing: -6, glow: 40, glowColor: 'rgba(255,255,255,.6)', skew: -0.12 });
+    ctx.restore();
+    if (t < 4.56) bg(ctx, `rgba(255,255,255,${1 - seg(t, 4.5, 4.56)})`);
+  }
+}
+
+// S4 5–7: text rings orbiting the car, camera spirals up
+function s4(t) {
+  bg(ctx, '#000');
+  setGroups('studio', 'ring'); floorFor(G.studio); hideCars(); spin(showCar(cars.hero, 0, 0, 0, 0), t * 3);
+  const k = seg(t, 5, 7);
+  lights({ amb: 0.06, key: 1.6, keyPos: V(1.5, 9, 2.5), shadow: true, rimA: 260, rimAColor: '#ff2436', rimB: 60, rimBColor: '#bcd0ff', env: ENV.studio, envI: 0.9, exposure: 0.95, bg: '#020203', fog: ['#020203', 12, 30] });
+  rings.forEach(([m, sp]) => { m.rotation.y = -t * 0.9 * sp; });
+  const ang = 0.6 + t * 0.9 + E.inExpo(seg(t, 6.5, 7)) * 2.5, rad = lerp(13, 7.6, E.inOutCubic(k)), h = lerp(3.4, 7.2, E.inOutCubic(k));
+  shoot(V(Math.sin(ang) * rad, h, Math.cos(ang) * rad), V(0, 0.9, 0), 40);
+  r3(); bloom(0.35, 8);
+  const p = seg(t, 6.15, 6.6);
+  if (p > 0) {
+    const e = E.outExpo(p), pe = E.outExpo(seg(t - 1 / 30, 6.15, 6.6)), a = lerp(1.4, 0, e), pa = lerp(1.4, 0, pe);
+    layer(c => { c.translate(CX, CY + 900); c.rotate(-a); c.translate(0, -900 + 360); txt(c, 'NEUE ÄRA', 0, 0, { size: 190, weight: 900, color: '#fff', spacing: -4, glow: 30, glowColor: 'rgba(255,60,30,.7)', skew: -0.12 }); }, { spin: (pa - a) * 1.4, cx: CX, cy: CY + 900 });
+  }
+  if (t > 6.75) post({ spin: 0.9 * E.inExpo(seg(t, 6.75, 7)), zoom: 0.5 * E.inExpo(seg(t, 6.75, 7)) });
+}
+
+// S5 7–9: team cuts on the beat
+function s5(t) {
+  const i = Math.min(3, Math.floor((t - 7) / 0.5)), team = SHOW[i], t0 = 7 + i * 0.5, k = seg(t, t0, t0 + 0.5);
+  const col = new THREE.Color(team.body), dark = col.clone().multiplyScalar(0.28);
+  const g = ctx.createRadialGradient(CX, CY - 100, 50, CX, CY, 1300); g.addColorStop(0, '#' + col.clone().multiplyScalar(0.55).getHexString()); g.addColorStop(1, '#' + dark.clone().multiplyScalar(0.3).getHexString());
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const name = team.name.toUpperCase(), sz = Math.min(260, 260 * 940 / measure(name, 260, 900, FD, -6));
+  const slide = lerp(80, -40, E.outCubic(k));
+  txt(ctx, name, CX + slide, CY - 520, { size: sz, weight: 900, color: '#' + new THREE.Color(team.accent).getHexString(), spacing: -6, skew: -0.14, alpha: 0.95 });
+  txt(ctx, name, CX + slide * 1.6, CY - 520 + sz * 0.95, { size: sz, weight: 900, stroke: 'rgba(255,255,255,.35)', lineWidth: 3, spacing: -6, skew: -0.14 });
+  setGroups('team'); hideCars(); const c = showCar(cars[team.id], 0, 0, 0, 0); spin(c, 0); steer(c, 0.18);
+  lights({ amb: 0.5, ambSky: '#ffffff', ambGround: '#' + dark.getHexString(), key: 2.6, keyPos: V(3, 10, 4), shadow: true, rimA: 160, rimAColor: '#' + new THREE.Color(team.accent).getHexString(), rimAPos: V(-6, 3, -4), rimB: 160, rimBColor: '#ffffff', rimBPos: V(6, 4, 6), env: ENV.studio, envI: 1.2, exposure: 1.0 });
+  const a = lerp(-0.75, -0.55, k) + i * 0.08;
+  shoot(V(Math.sin(a) * lerp(8.6, 7.6, E.outCubic(k)), lerp(1.4, 1.1, k), -Math.cos(a) * lerp(8.6, 7.6, E.outCubic(k))), V(0, 0.45, 0.2), 38);
+  r3({ zoom: k < 0.12 ? 0.06 * (1 - k / 0.12) : 0 });
+  txt(ctx, `#${team.numbers[0]}  ${team.drivers[0]}`, 80, H - 360, { size: 54, weight: 800, color: '#fff', align: 'left', skew: -0.12 });
+  txt(ctx, `#${team.numbers[1]}  ${team.drivers[1]}`, 80, H - 290, { size: 54, weight: 800, color: 'rgba(255,255,255,.6)', align: 'left', skew: -0.12 });
+  txt(ctx, `TEAM ${String(i + 1).padStart(2, '0')} / 11`, W - 80, H - 290, { size: 30, weight: 500, fam: FM, color: 'rgba(255,255,255,.7)', align: 'right' });
+  ctx.fillStyle = C.red; ctx.fillRect(80, H - 410, 120 * E.outExpo(k), 10);
+  if (t < t0 + 0.05) bg(ctx, `rgba(255,255,255,${0.5 * (1 - (t - t0) / 0.05)})`);
+  if (t > 8.55) post({ spin: 1.4 * E.inExpo(seg(t, 8.55, 9)), zoom: 0.25 * E.inCubic(seg(t, 8.55, 9)), n: 22 });
+}
+
+// S6 9–11: white void, car carving an S with a red racing line, words on the beat
+const WORDS = [['Jede', 9.0], ['Kurve.', 9.25], ['Jede', 9.5], ['Linie.', 9.75], ['Jeder', 10.0], ['Meter.', 10.25], ['Für', 10.5], ['diesen Moment.', 10.75]];
+const SPATH = (u) => V(Math.sin(u * Math.PI * 2) * 3.2, 0, 14 - u * 30);
+const SLINE = Array.from({ length: 241 }, (_, i) => SPATH(i / 240));
+const racingLine = new THREE.Mesh(ribbon(SLINE, 0.35, 0.015, false), new THREE.MeshBasicMaterial({ color: '#e10600', side: THREE.DoubleSide })); G.white.add(racingLine);
+function placeOnPath(c, u) {
+  const p = SPATH(u), q = SPATH(u + 0.002), dx = q.x - p.x, dz = q.z - p.z;
+  showCar(c, p.x, 0, p.z, Math.atan2(-dx, -dz)); spin(c, u * 80);
+  const q2 = SPATH(u + 0.02); steer(c, clamp((Math.atan2(-(q2.x - q.x), -(q2.z - q.z)) - Math.atan2(-dx, -dz)) * 3, -0.4, 0.4));
+  return p;
+}
+function whiteLights() { lights({ amb: 1.1, ambSky: '#ffffff', ambGround: '#d6d4cf', key: 2.2, keyPos: V(4, 16, 6), shadow: true, env: ENV.white, envI: 1.0, exposure: 1.0, bg: '#f3f2ee', fog: ['#f3f2ee', 25, 70] }); }
+function s6(t) {
+  setGroups('white'); hideCars(); whiteLights();
+  const u = lerp(0.12, 0.62, seg(t, 9, 11));
+  const p = placeOnPath(cars.hero, u);
+  racingLine.visible = true; racingLine.geometry.setDrawRange(0, Math.floor(u * 240) * 6);
+  key.position.set(p.x + 4, 16, p.z + 6); key.target.position.copy(p);
+  shoot(V(p.x + 2.5, 15, p.z + 7), p.clone().setY(0), 34, 0.0);
+  r3();
+  let idx = 0; for (let i = 0; i < WORDS.length; i++) if (t >= WORDS[i][1]) idx = i;
+  const [w, t0] = WORDS[idx], R = rng(idx * 13 + 5), pp = seg(t, t0, t0 + 0.12), sc = lerp(1.12, 1, E.outCubic(pp));
+  const x = CX + (R() - 0.5) * 140, y = 430 + (R() - 0.5) * 100;
+  ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc);
+  txt(ctx, w, 0, 0, { size: idx === 7 ? 108 : 140, weight: 750, color: C.ink, blur: (1 - pp) * 6, spacing: -2 });
+  ctx.restore();
+  txt(ctx, String(idx + 1).padStart(2, '0') + ' / 08', 80, H - 120, { size: 26, weight: 500, fam: FM, color: 'rgba(0,0,0,.4)', align: 'left' });
+}
+
+// S7 11–13: team-radio bubble over the cockpit, zoom in, whip out
+function bubble(c, t) {
+  const bw = 820, bh = 250, bx = CX - bw / 2, by = CY - bh / 2;
+  const gr = c.createLinearGradient(bx, by, bx, by + bh); gr.addColorStop(0, '#ff2a1a'); gr.addColorStop(1, '#c80500');
+  c.save(); c.shadowColor = 'rgba(0,0,0,.45)'; c.shadowBlur = 50; c.fillStyle = gr; rrect(c, bx, by, bw, bh, 64); c.fill(); c.restore();
+  c.fillStyle = gr; c.beginPath(); c.moveTo(bx + bw - 70, by + bh - 20); c.quadraticCurveTo(bx + bw + 10, by + bh + 10, bx + bw + 26, by + bh + 6); c.quadraticCurveTo(bx + bw - 10, by + bh - 10, bx + bw - 6, by + bh - 70); c.fill();
+  c.fillStyle = '#fff'; c.beginPath(); c.arc(bx + 92, by + 108, 38, 0, Math.PI * 2); c.fill();
+  c.fillStyle = '#d00800'; c.beginPath(); c.moveTo(bx + 80, by + 88); c.lineTo(bx + 108, by + 108); c.lineTo(bx + 80, by + 128); c.fill();
+  const R = rng(11), prog = seg(t, 11.15, 12.1);
+  for (let i = 0; i < 46; i++) { const h = 10 + Math.pow(R(), 1.6) * 90 * (0.4 + 0.6 * Math.abs(Math.sin(i * 0.55))); c.fillStyle = i / 46 < prog ? '#ffffff' : 'rgba(255,255,255,.45)'; rrect(c, bx + 160 + i * 12.2, by + 108 - h / 2, 6, h, 3); c.fill(); }
+  txt(c, '0:0' + Math.min(4, Math.floor(prog * 5)), bx + bw - 60, by + 108, { size: 30, weight: 600, color: 'rgba(255,255,255,.8)', align: 'right' });
+  txt(c, 'TEAM RADIO · Runde 41'.slice(0, Math.floor(seg(t, 11.3, 11.8) * 21)), bx + 60, by + 200, { size: 32, weight: 700, color: 'rgba(255,255,255,.92)', align: 'left' });
+}
+function s7(t) {
+  bg(ctx, '#000');
+  if (t < 12.05) {
+    setGroups('studio'); floorFor(G.studio); hideCars(); spin(showCar(cars.hero, 0, 0, 0, 0), 0);
+    lights({ amb: 0.08, key: 1.2, keyPos: V(2, 8, 3), rimA: 200, rimAColor: '#ff2436', rimAPos: V(-4, 2, -2), rimATarget: V(0, 0.7, -0.4), rimB: 140, env: ENV.studio, envI: 0.7, exposure: 0.9, bg: '#050506' });
+    shoot(V(lerp(1.4, 1.1, seg(t, 11, 12)), 1.15, lerp(-1.9, -1.6, seg(t, 11, 12))), V(0, 0.75, -0.25), 34);
+    r3({ filter: 'blur(9px) brightness(0.7)' });
+    const k = E.outBack(seg(t, 11.0, 11.35)), x = lerp(-900, 0, k), xp = lerp(-900, 0, E.outBack(seg(t - 1 / 30, 11.0, 11.35)));
+    const z = 1 + 3.5 * E.inExpo(seg(t, 11.75, 12.05)), zp = 1 + 3.5 * E.inExpo(seg(t - 1 / 30, 11.75, 12.05));
+    layer(c => { c.translate(x + CX - 330, CY - 20); c.scale(z, z); c.translate(-CX + 330, -CY + 20); bubble(c, t); }, { dx: (x - xp) * 1.3, zoom: (z - zp) * 0.25, cx: CX - 330 + x, cy: CY - 20, n: 14 });
+  } else {
+    bg(ctx, '#d00800');
+    radial(ctx, CX, CY, 1100, [[0, 'rgba(255,90,60,.6)'], [1, 'rgba(200,0,0,0)']]);
+    const k = seg(t, 12.05, 12.65), tx = (k2) => CX + 500 - 1000 * E.inOutCubic(k2), x = tx(k), xp = tx(seg(t - 1 / 30, 12.05, 12.65));
+    ctx.save(); ctx.globalAlpha = 0.3; const R = rng(5);
+    for (let i = 0; i < 40; i++) { const h = 40 + R() * 700; ctx.fillStyle = '#fff'; rrect(ctx, (i * 60 - t * 1400) % (W + 200), CY - 520 - h / 4, 26, h / 2, 13); ctx.fill(); }
+    ctx.restore();
+    layer(c => txt(c, 'Box, box.', x, CY + 40, { size: 190, weight: 900, color: '#fff', spacing: -4, skew: -0.12 }), { dx: (x - xp) * 1.5 });
+    const wp = E.inExpo(seg(t, 12.62, 13.0));
+    if (wp > 0) { ctx.save(); ctx.fillStyle = C.paper; ctx.fillRect(W - W * wp * 1.1, 0, W * 1.2, H); ctx.restore(); if (wp < 1) post({ dx: 260 }); }
+  }
+}
+
+// S8 13–15: white void, camera tracks past the parked car, typed line
+const LINE = 'Nächster Halt: Monza.';
+function s8cam(t) { const n = LINE.length * E.outCubic(seg(t, 13.05, 14.1)); return measure(LINE.slice(0, Math.floor(n)), 100, 750) + (n % 1) * 50; }
+function s8(t) {
+  setGroups('white'); hideCars(); whiteLights(); racingLine.visible = false;
+  showCar(cars.hero, 0, 0, 0, Math.PI / 2 + 0.25); spin(cars.hero, 0); steer(cars.hero, -0.25);
+  const k = seg(t, 13, 15);
+  key.position.set(4, 16, 6); key.target.position.set(0, 0, 0);
+  shoot(V(lerp(-3.5, 3.0, E.inOutCubic(k)), 0.7, 6.2), V(lerp(-1.2, 1.2, E.inOutCubic(k)), 0.55, 0), 32);
+  r3();
+  const n = LINE.length * E.outCubic(seg(t, 13.05, 14.1)), full = measure(LINE, 100, 750);
+  const startX = CX - 60, camW = s8cam(t), camP = s8cam(t - 1 / 30), camX = Math.min(camW, full - 420), camXp = Math.min(camP, full - 420);
+  const y = 520;
+  layer(c => {
+    c.textBaseline = 'middle'; c.textAlign = 'left';
+    for (let i = 0; i < LINE.length; i++) {
+      const vis = clamp(n - i); if (vis <= 0) break;
+      const x = startX - camX + measure(LINE.slice(0, i), 100, 750), isM = i >= 15 && i < 20;
+      c.save(); c.globalAlpha = vis; if (vis < 1) c.filter = `blur(${(1 - vis) * 10}px)`;
+      c.fillStyle = isM ? C.red : C.ink; c.font = font(100, isM ? 900 : 750); c.fillText(LINE[i], x, y + (1 - vis) * 20); c.restore();
+    }
+  }, { dx: -(camX - camXp) * 1.6, n: 14 });
+  if (Math.floor(t * 4) % 2 === 0 && t < 14.3) { ctx.fillStyle = C.red; ctx.fillRect(startX - camX + camW + 6, y - 54, 6, 108); }
+  if (t > 14.6) post({ zoom: 1.4 * E.inExpo(seg(t, 14.6, 15)), cx: CX, cy: y });
+}
+
+// S9 15–17: real Monza layout in 3D, camera falls back from the start line, lap traced
+function s9(t) {
+  setGroups('map'); hideCars();
+  lights({ amb: 1.2, ambSky: '#ffffff', ambGround: '#cfd3c8', key: 1.2, keyPos: V(10, 30, 10), env: ENV.white, envI: 0.6, exposure: 1.0, bg: '#e9ebe3', fog: ['#e9ebe3', 60, 140] });
+  const z = E.outExpo(seg(t, 15, 15.75)), zp = E.outExpo(seg(t - 1 / 30, 15, 15.75)), drift = seg(t, 15.75, 17);
+  const s = track[0];
+  const camAt = (zz) => {
+    const a = lerp(0.2, -0.35, zz) + drift * 0.25, d = lerp(0, 38, zz), h = lerp(5, 34, zz);
+    return [V(lerp(s.x, 0, zz) + Math.sin(a) * d, h, lerp(s.z, 0, zz) + Math.cos(a) * d + lerp(0.01, 0, zz)), V(lerp(s.x, 0, zz), 0, lerp(s.z, 0, zz))];
+  };
+  const [pos, tgt] = camAt(z);
+  shoot(pos, tgt, lerp(60, 38, z));
+  const d = E.inOutCubic(seg(t, 15.35, 16.55)), m = Math.floor(d * track.length);
+  progress.geometry.setDrawRange(0, m * 6);
+  const pp = track[Math.min(track.length - 1, m)];
+  dot.position.copy(pp).setY(0.35); pulse.position.copy(pp).setY(0.06);
+  const ph = (t * 2) % 1; pulse.scale.setScalar(1 + ph * 2.5); pulse.material.opacity = 1 - ph;
+  r3({ zoom: (zp - z) * 0.9 });
+  bloom(0.25, 6, 3);
+  const cp = E.outBack(seg(t, 15.75, 16.15)), cy = lerp(H + 100, H - 360, cp);
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.18)'; ctx.shadowBlur = 40; ctx.fillStyle = 'rgba(255,255,255,.95)'; rrect(ctx, 60, cy, W - 120, 240, 44); ctx.fill(); ctx.restore();
+  ctx.fillStyle = C.red; rrect(ctx, 100, cy + 50, 100, 140, 20); ctx.fill();
+  txt(ctx, 'R16', 150, cy + 120, { size: 40, weight: 900, color: '#fff', skew: -0.12 });
+  txt(ctx, 'Autodromo di Monza', 235, cy + 95, { size: 56, weight: 800, color: C.ink, align: 'left' });
+  txt(ctx, 'Italien · 5,793 km · 53 Runden', 235, cy + 160, { size: 32, weight: 500, color: '#6b6f78', align: 'left' });
+  const wp = E.inOutCubic(seg(t, 16.6, 17));
+  if (wp > 0) { ctx.save(); const g = ctx.createLinearGradient(0, H, W, 0); g.addColorStop(0, '#2a3cc8'); g.addColorStop(0.5, '#0a1030'); g.addColorStop(1, '#05070f'); ctx.fillStyle = g; ctx.translate(0, H); ctx.rotate(-0.5); ctx.fillRect(-400, -H * 2.6 * wp, W * 2, H * 2.6); ctx.restore(); }
+}
+
+// S10 17–19: the car alone under a blue spotlight
+function s10(t) {
+  bg(ctx, C.navy);
+  setGroups('studio', 'spot'); floorFor(G.studio); hideCars(); spin(showCar(cars.hero, 0, 0, 0, 0), 0);
+  const swing = E.inOutCubic(seg(t, 17, 17.8));
+  const sp = V(lerp(-9, 0, swing), 13, lerp(4, 0.5, swing));
+  spot.position.copy(sp); spot.target.position.set(0, 0, 0); spot.intensity = 900;
+  cone.position.copy(sp).lerp(V(0, 0, 0), 0.5); cone.lookAt(sp); cone.rotateX(-Math.PI / 2); cone.scale.set(1, sp.length() / 14, 1);
+  lights({ amb: 0.05, ambSky: '#5060ff', key: 0, rimA: 25, rimAColor: '#5a5cff', rimAPos: V(-6, 3, -5), rimB: 0, env: ENV.studio, envI: 0.35, exposure: 1.0, bg: '#03040b', fog: ['#03040b', 10, 34] });
+  const a = -0.9 + t * 0.12;
+  shoot(V(Math.sin(a) * 10.5, lerp(1.0, 2.2, seg(t, 17, 19)), Math.cos(a) * 10.5), V(0, 1.6, 0), 40);
+  r3(); bloom(0.4, 10);
+  if (t < 17.8) {
+    const a1 = seg(t, 17.3, 17.55);
+    txt(ctx, 'Nur ein Zehntel.', CX, 420, { size: 84, weight: 700, color: '#e9ecff', alpha: a1, blur: (1 - a1) * 14 });
+  } else {
+    const lines = [['Nur', 'ein', 'Zehntel'], ['zwischen', 'Traum', 'und', 'Titel.']];
+    let wi = 0;
+    lines.forEach((ws, li) => {
+      const y = 380 + li * 108, sz = li ? 76 : 92, full = measure(ws.join(' '), sz, 700); let x = CX - full / 2;
+      ws.forEach(w => {
+        const t0 = 17.85 + wi * 0.13, aa = E.outCubic(seg(t, t0, t0 + 0.3));
+        txt(ctx, w, x, y + (1 - aa) * 22, { size: sz, weight: 700, color: li ? '#9aa2ff' : '#f1f3ff', alpha: aa, blur: (1 - aa) * 18, align: 'left' });
+        x += measure(w + ' ', sz, 700); wi++;
+      });
+    });
+  }
+  if (t > 18.75) post({ zoom: 0.8 * E.inExpo(seg(t, 18.75, 19)) });
+}
+
+// S11 19–20.5: night chase cam, words over the shot
+function s11(t) {
+  setGroups('night'); hideCars();
+  const c = showCar(cars.hero, 0, 0, 0, 0), speed = 80;
+  spin(c, t * speed / 0.36); rain(c, Math.floor(t * 4) % 2 === 0); steer(c, Math.sin(t * 3) * 0.04);
+  const U = G.night.userData; U.road.material.map.offset.y = -(t * speed / 600 * 60) % 1;
+  U['kerb-1'].material.map.offset.y = U.kerb1.material.map.offset.y = -(t * speed / 600 * 90) % 1;
+  for (const p of poles) p.position.z = ((p.userData.base + t * speed) % 480 + 480) % 480 - 460;
+  lights({ amb: 0.25, ambSky: '#38407a', ambGround: '#0a0a0a', key: 1.4, keyColor: '#ffd9a8', keyPos: V(-6, 14, -10), keyTarget: V(0, 0, 0), shadow: true, rimA: 180, rimAColor: '#ffcf90', rimAPos: V(5, 6, 3), rimB: 120, rimBColor: '#ff2a1a', rimBPos: V(0, 1.4, 4), rimBTarget: V(0, 0.4, 0), env: ENV.night, envI: 0.8, exposure: 1.05, bg: '#05060d', fog: ['#05060d', 40, 260] });
+  const R = rng(Math.floor(t * 30)), jx = (R() - 0.5) * 0.04, jy = (R() - 0.5) * 0.03;
+  shoot(V(0.25 + jx, 1.25 + jy, 6.4), V(0, 0.75, -8), 44, Math.sin(t * 2.4) * 0.015);
+  r3(); bloom(0.7, 9);
+  vignette(0.6);
+  const words = [['aber', 19.0], ['nicht', 19.5], ['heute.', 20.0]];
+  let w = null; words.forEach(([s, t0]) => { if (t >= t0) w = [s, t0]; });
+  if (w) { const p = E.outExpo(seg(t, w[1], w[1] + 0.12)); txt(ctx, w[0], CX, 560, { size: 160, weight: 900, color: '#fff', alpha: p, blur: (1 - p) * 10, glow: 30, glowColor: 'rgba(0,0,0,.6)', spacing: -3, skew: -0.12 }); }
+  txt(ctx, 'ONBOARD · 312 KM/H · OVERTAKE', 70, 120, { size: 26, weight: 600, fam: FM, color: 'rgba(255,255,255,.6)', align: 'left' });
+}
+
+// S12 20.5–22.5: orange planet sweep, then the car in gold light and dropping characters
+const DROP = 'Zu langsam, sagten sie. Jetzt: Pole.';
+function s12(t) {
+  bg(ctx, '#000');
+  if (t < 20.95) {
+    const k = E.inOutCubic(seg(t, 20.5, 20.95)), kp = E.inOutCubic(seg(t - 1 / 30, 20.5, 20.95));
+    const x = lerp(W + 1300, -1650, k), xp = lerp(W + 1300, -1650, kp);
+    layer(c => { const g = c.createRadialGradient(x - 500, CY - 600, 100, x, CY, 1600); g.addColorStop(0, '#ffb08a'); g.addColorStop(0.5, '#ff5a2a'); g.addColorStop(1, '#a0140a'); c.fillStyle = g; c.beginPath(); c.arc(x, CY + 200, 1500, 0, Math.PI * 2); c.fill(); }, { dx: (x - xp) * 0.8 });
+    return;
+  }
+  setGroups('studio'); floorFor(G.studio); hideCars(); spin(showCar(cars.hero, 0, 0, 0, 0), 0);
+  lights({ amb: 0.03, key: 0.6, keyColor: '#ffcc80', keyPos: V(0, 8, -6), rimA: 380, rimAColor: '#ffb347', rimAPos: V(-4, 1.2, -6), rimATarget: V(0, 0.4, -1.5), rimB: 300, rimBColor: '#ff8a2a', rimBPos: V(4, 1.2, -6), rimBTarget: V(0, 0.4, -1.5), env: ENV.studio, envI: 0.5, exposure: 1.0, bg: '#000', fog: ['#000', 6, 18] });
+  const k = seg(t, 20.95, 22.5);
+  shoot(V(lerp(-0.6, 0.3, k), lerp(0.35, 0.5, k), lerp(-7.5, -5.4, E.outCubic(k))), V(0, 0.5, 0), 34, lerp(0.05, -0.05, k));
+  r3({ filter: 'brightness(0.75)' }); bloom(0.45, 9);
+  const rate = 0.033, t0 = 21.0, fsz = 104;
+  const camF = (tt) => { const m = clamp((tt - t0) / rate, 0, DROP.length); return Math.max(0, measure(DROP.slice(0, Math.floor(m)), fsz, 750) - 560); };
+  const cam = camF(t) * 0.92, camp = camF(t - 1 / 30) * 0.92, tilt = -0.06 * E.inOutCubic(seg(t, 22.0, 22.5));
+  layer(c => {
+    c.translate(CX, CY); c.rotate(tilt); c.translate(-CX, -CY); c.textBaseline = 'alphabetic'; c.textAlign = 'left';
+    for (let i = 0; i < DROP.length; i++) {
+      const p = clamp((t - (t0 + i * rate)) / 0.14); if (p <= 0) break;
+      const e = E.outCubic(p), x = 140 - cam + measure(DROP.slice(0, i), fsz, 750), isPole = i >= DROP.length - 5;
+      c.save(); c.globalAlpha = e; if (p < 1) c.filter = `blur(${(1 - e) * 9}px)`;
+      c.font = font(fsz, 750); c.fillStyle = isPole ? C.gold : '#f4f4f4'; if (isPole) { c.shadowColor = C.orange; c.shadowBlur = 40; }
+      c.fillText(DROP[i], x, 470 - (1 - e) * 70); c.restore();
+    }
+  }, { dx: -(cam - camp) * 1.8, n: 14 });
+  vignette(0.5);
+  if (t > 22.3) post({ dx: 300 * E.inExpo(seg(t, 22.3, 22.5)) });
+}
+
+// S13 22.5–23: grey flash to black
+function s13(t) { const v = Math.round(lerp(150, 8, E.outCubic(seg(t, 22.5, 23)))); bg(ctx, `rgb(${v},${v},${v})`); }
+
+// S14 23–26: end card, car turning under a red rim
+function s14(t) {
+  bg(ctx, '#0b0d16');
+  setGroups('studio'); floorFor(G.studio); hideCars(); spin(showCar(cars.hero, 0, 0, 0, -0.4 + (t - 23) * 0.25), 0);
+  lights({ amb: 0.1, key: 2.0, keyPos: V(1.5, 9, 2.5), shadow: true, rimA: 300, rimAColor: '#ff2436', rimB: 200, env: ENV.studio, envI: 1.0, exposure: 0.95, bg: '#0b0d16', fog: ['#0b0d16', 12, 28] });
+  shoot(V(6.2, 2.2, 7.6), V(0, 0.2, 0), 40);
+  r3({ alpha: seg(t, 23, 23.3) }); bloom(0.3, 8);
+  const lp = E.outBack(seg(t, 23.0, 23.35)), split = 18 * (1 - E.outCubic(seg(t, 23.0, 23.5))), ly = 420;
+  ctx.save(); ctx.globalAlpha = seg(t, 23, 23.08); ctx.translate(CX, ly); ctx.scale(lerp(0.6, 1, lp), lerp(0.6, 1, lp)); ctx.translate(-CX, -ly);
+  for (const [dx, col] of [[-split, '#00e5ff'], [split, '#ff1744']]) { ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha *= 0.85; txt(ctx, 'FORMEL 1', CX + dx, ly, { size: 150, weight: 900, color: col, spacing: -2, skew: -0.16 }); ctx.restore(); }
+  txt(ctx, 'FORMEL 1', CX, ly, { size: 150, weight: 900, color: '#fff', spacing: -2, skew: -0.16 });
+  ctx.fillStyle = C.red; ctx.fillRect(CX - 300 * lp, ly + 95, 600 * lp, 12);
+  txt(ctx, 'SAISON 2026', CX, ly + 170, { size: 54, weight: 800, color: '#fff', spacing: 14, alpha: seg(t, 23.2, 23.5) });
+  ctx.restore();
+  const by = H - 470, bw = 680, bh = 92, bx = CX - bw / 2;
+  const wipe = E.inOutCubic(seg(t, 23.3, 23.7));
+  if (t < 23.8) {
+    ctx.save(); const g = ctx.createLinearGradient(bx, 0, bx + bw, 0); g.addColorStop(0, '#ff1744'); g.addColorStop(0.5, '#ffffff'); g.addColorStop(1, '#e10600');
+    ctx.fillStyle = g; const hh = 44 * (1 + seg(t, 23.55, 23.8) * 1.0); rrect(ctx, bx, by + bh / 2 - hh / 2, Math.max(1, bw * wipe), hh, 22); ctx.fill(); ctx.restore();
+  } else {
+    const p = E.outBack(seg(t, 23.8, 24.1));
+    ctx.save(); ctx.translate(CX, by + bh / 2); ctx.scale(lerp(0.92, 1, p), lerp(0.92, 1, p)); ctx.translate(-CX, -(by + bh / 2));
+    ctx.fillStyle = '#e10600'; rrect(ctx, bx - 6, by + 5, bw, bh, 24); ctx.fill();
+    ctx.fillStyle = '#fff'; rrect(ctx, bx, by, bw, bh, 24); ctx.fill();
+    ctx.fillStyle = '#0b0d16'; rrect(ctx, bx + 10, by + 10, bw - 130, bh - 20, 16); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(bx + 52, by + bh / 2 - 4, 14, 0, Math.PI * 2); ctx.stroke(); ctx.beginPath(); ctx.moveTo(bx + 62, by + bh / 2 + 6); ctx.lineTo(bx + 74, by + bh / 2 + 18); ctx.stroke();
+    const q = 'lights out and away we go', shown = q.slice(0, Math.floor(seg(t, 24.0, 24.8) * q.length));
+    txt(ctx, shown + (Math.floor(t * 3) % 2 ? '|' : ''), bx + 96, by + bh / 2, { size: 31, weight: 600, color: '#fff', align: 'left' });
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) { ctx.fillStyle = (i + j) % 2 ? '#0b0d16' : '#fff'; ctx.fillRect(bx + bw - 102 + i * 18, by + 19 + j * 18, 18, 18); }
+    ctx.strokeStyle = '#0b0d16'; ctx.lineWidth = 3; ctx.strokeRect(bx + bw - 102, by + 19, 72, 54);
+    ctx.restore();
+    txt(ctx, '24 RENNEN · 11 TEAMS · 22 FAHRER', CX, by + 175, { size: 32, weight: 700, color: 'rgba(255,255,255,.7)', spacing: 4, alpha: seg(t, 24.3, 24.7) });
+  }
+  if (t > 25.6) bg(ctx, `rgba(0,0,0,${seg(t, 25.6, 26)})`);
+}
+
+// ------------------------------------------------------------------ timeline
+const SCENES = [[0, 2, s1], [2, 3, s2], [3, 5, s3], [5, 7, s4], [7, 9, s5], [9, 11, s6], [11, 13, s7], [13, 15, s8], [15, 17, s9], [17, 19, s10], [19, 20.5, s11], [20.5, 22.5, s12], [22.5, 23, s13], [23, 26.01, s14]];
+function render(t) {
+  clear(ctx);
+  const sc = SCENES.find(([a, b]) => t >= a && t < b) || SCENES[SCENES.length - 1];
+  sc[2](t);
+  const drop = (t >= 4.5 && t < 17) || (t >= 19 && t < 22.5);
+  if (drop) {
+    const ph = ((t - 4.5) % 0.5 + 0.5) % 0.5, punch = Math.exp(-ph * 18) * 0.018;
+    if (punch > 0.002) { clear(bctx); bctx.drawImage(cv, 0, 0); ctx.save(); ctx.setTransform(1 + punch, 0, 0, 1 + punch, -CX * punch, -CY * punch); ctx.drawImage(BUF, 0, 0); ctx.restore(); }
+  }
+  grain(t, 0.06);
+}
+window.render = render; window.DURATION = DURATION;
+await Promise.all(['400', '500', '600', '650', '700', '750', '800', '900'].map(w => document.fonts.load(`${w} 100px "Inter Display"`)));
+await document.fonts.load('500 30px "JetBrains Mono"');
+// warm up: compile every set once so the first frame of each scene isn't slow
+for (const [a] of SCENES) render(a + 0.01);
+window.ready = true;
+if (!navigator.webdriver) { const t0 = performance.now(); const loop = () => { render(((performance.now() - t0) / 1000) % DURATION); requestAnimationFrame(loop); }; loop(); }
+</script>
+</body>
+</html>
