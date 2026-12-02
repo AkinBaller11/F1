@@ -232,7 +232,20 @@ groove(19.0, 22.5)
 pads(19.0, 22.5, 2000, 0.45)
 pas = engine(19.0, 20.5, 340, 300, 0.3)
 pas *= np.linspace(1, 0.2, len(pas))
-add(pas, 19.0, 1.0, 0.3)
+import os
+_clip = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'clip', 'onboard.wav')
+if os.path.exists(_clip):
+    # the onboard clip's own sound (sped up like the picture), under the music
+    with wave.open(_clip) as w:
+        a = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, w.getnchannels()).astype(float) / 32768
+    a = a.mean(1)
+    a = a / (np.max(np.abs(a)) + 1e-9)
+    n = len(a)
+    a *= np.minimum(1, np.arange(n) / (0.03 * SR)) * np.minimum(1, (n - np.arange(n)) / (0.12 * SR))
+    add(a, 19.0, 0.55)
+    add(pas, 19.0, 0.35, 0.3)
+else:
+    add(pas, 19.0, 1.0, 0.3)
 # end card
 add(impact(), 22.5, 0.7)
 add(pad([57, 64, 67, 71, 76], 3.6, cutoff=2200), 22.9, 0.8)
